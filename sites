@@ -1,0 +1,25 @@
+#!/bin/bash
+# Prints the sites that may show notifications, one per line, from the list
+# in ~/.config/quiet-browsers/notification-sites. Sourced by install.sh and
+# check; with --seed it first writes that list, when there is none, from the
+# sites already allowed in the profiles of the Chromium-family browsers.
+set -euo pipefail
+list=${XDG_CONFIG_HOME:-$HOME/.config}/quiet-browsers/notification-sites
+
+if [[ ${1:-} == --seed && ! -e $list ]]; then
+  mkdir -p "$(dirname "$list")"
+  {
+    echo "# Sites that may show notifications in Chromium, Chrome, Brave, Edge and"
+    echo "# Vivaldi. One per line, like https://example.com or [*.]example.com."
+    echo "# Run install.sh of taomarchy-quiet-browsers after a change."
+    shopt -s nullglob
+    config=${XDG_CONFIG_HOME:-$HOME/.config}
+    for prefs in "$config"/{chromium,google-chrome*,microsoft-edge*,vivaldi*,BraveSoftware/*}/*/Preferences; do
+      jq -r '.profile.content_settings.exceptions.notifications // {} | to_entries[]
+        | select(.value.setting == 1) | .key | split(",")[0] | sub(":443$"; "")' "$prefs" 2>/dev/null || true
+    done | grep -E '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' | LC_ALL=C sort -u || true
+  } >"$list"
+fi
+
+[[ -f $list ]] || exit 0
+sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$list" | LC_ALL=C sort -u

@@ -1,0 +1,152 @@
+#!/bin/bash
+# The part that touches system files.
+# Usage: root-install [--root DIR] install|check [site...]
+#        root-install [--root DIR] remove
+# install and remove need root; check only reads. --root DIR works on a copy
+# of the system under DIR (the tests use it).
+#
+# Chromium family (Chromium, Chrome, Brave, Edge, Vivaldi), per policy folder:
+#   recommended/taomarchy-quiet-browsers.json  translation off, as a default
+#   managed/taomarchy-quiet-browsers.json      notifications blocked, except
+#                                              for the sites given
+# Firefox family (Firefox, Zen): two entries merged into policies.json.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
+
+root=
+if [[ ${1:-} == --root ]]; then
+  root=${2%/}
+  shift 2
+fi
+verb=${1:-}
+shift || true
+name=taomarchy-quiet-browsers.json
+translate_pref=browser.translations.automaticallyPopup
+site_pattern='^([a-z*]+://)?(\[\*\.\])?[A-Za-z0-9.-]+(:[0-9]+)?$'
+
+usage() {
+  echo "usage: root-install [--root DIR] install|check [site...] | remove" >&2
+  exit 1
+}
+
+have() { # true when any of the given paths exists
+  local path
+  for path in "$@"; do
+    [[ -e $root$path ]] && return 0
+  done
+  return 1
+}
+
+# Policy folders of the Chromium-family browsers that are installed.
+chromium_folders() {
+  shopt -s nullglob
+  local found
+  found=("$root"/usr/bin/chromium "$root"/usr/bin/vivaldi*)
+  if have /etc/chromium/policies || (( ${#found[@]} )); then echo /etc/chromium/policies; fi
+  found=("$root"/usr/bin/google-chrome*)
+  if have /etc/opt/chrome/policies || (( ${#found[@]} )); then echo /etc/opt/chrome/policies; fi
+  found=("$root"/usr/bin/brave*)
+  if have /etc/brave/policies || (( ${#found[@]} )); then echo /etc/brave/policies; fi
+  found=("$root"/usr/bin/microsoft-edge*)
+  if have /etc/opt/edge/policies || (( ${#found[@]} )); then echo /etc/opt/edge/policies; fi
+  shopt -u nullglob
+}
+
+# The policies.json each installed Firefox-family browser reads. Firefox
+# reads the one in /etc when it exists and ignores the other.
+firefox_files() {
+  if have /etc/firefox/policies/policies.json; then
+    echo /etc/firefox/policies/policies.json
+  elif have /usr/lib/firefox; then
+    echo /usr/lib/firefox/distribution/policies.json
+  fi
+  if have /opt/zen-browser; then echo /opt/zen-browser/distribution/policies.json; fi
+}
+
+recommended_json() { jq -n '{TranslateEnabled: false}'; }
+
+managed_json() { # sites...
+  jq -n '{DefaultNotificationsSetting: 2} + (if ($ARGS.positional | length) > 0 then {NotificationsAllowedForUrls: $ARGS.positional} else {} end)' --args "$@"
+}
+
+firefox_with() {
+  jq --arg pref "$translate_pref" '
+    .policies.Permissions.Notifications.BlockNewRequests = true
+    | .policies.Preferences[$pref] = {Value: false, Status: "default"}' "$@"
+}
+
+firefox_without() {
+  jq --arg pref "$translate_pref" '
+    del(.policies.Permissions.Notifications.BlockNewRequests)
+    | del(.policies.Preferences[$pref])
+    | if .policies.Permissions.Notifications == {} then del(.policies.Permissions.Notifications) else . end
+    | if .policies.Permissions == {} then del(.policies.Permissions) else . end
+    | if .policies.Preferences == {} then del(.policies.Preferences) else . end' "$@"
+}
+
+same_json() { # file, expected text
+  [[ -f $1 ]] && [[ $(jq -S . "$1" 2>/dev/null) == "$(jq -S . <<<"$2")" ]]
+}
+
+put() { # text, destination
+  local tmp
+  install -d -m 0755 "$(dirname "$2")"
+  tmp=$(mktemp "$2.XXXXXX")
+  printf '%s\n' "$1" >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$2"
+}
+
+for site in "$@"; do
+  [[ $verb != remove && $site =~ $site_pattern ]] || {
+    echo "not a site: $site (write it like https://example.com or [*.]example.com)" >&2
+    exit 1
+  }
+done
+
+status=0
+case $verb in
+install)
+  while read -r dir; do
+    put "$(recommended_json)" "$root$dir/recommended/$name"
+    put "$(managed_json "$@")" "$root$dir/managed/$name"
+    echo "set $dir"
+  done < <(chromium_folders)
+  while read -r file; do
+    if [[ -e $root$file ]]; then
+      new=$(firefox_with "$root$file") || { echo "left alone, not valid JSON: $file" >&2; status=2; continue; }
+    else
+      new=$(firefox_with -n '{policies: {}}')
+    fi
+    put "$new" "$root$file"
+    echo "set $file"
+  done < <(firefox_files)
+  ;;
+remove)
+  while read -r dir; do
+    rm -f "$root$dir/recommended/$name" "$root$dir/managed/$name"
+    echo "cleared $dir"
+  done < <(chromium_folders)
+  while read -r file; do
+    [[ -e $root$file ]] || continue
+    new=$(firefox_without "$root$file") || { echo "left alone, not valid JSON: $file" >&2; status=2; continue; }
+    put "$new" "$root$file"
+    echo "cleared $file"
+  done < <(firefox_files)
+  ;;
+check)
+  while read -r dir; do
+    same_json "$root$dir/recommended/$name" "$(recommended_json)" || { echo "translation prompts are not off: $dir"; status=1; }
+    same_json "$root$dir/managed/$name" "$(managed_json "$@")" || { echo "notification prompts are not off, or the list of allowed sites differs: $dir"; status=1; }
+  done < <(chromium_folders)
+  while read -r file; do
+    if [[ -f $root$file ]] && new=$(firefox_with "$root$file" 2>/dev/null) && same_json "$root$file" "$new"; then
+      continue
+    fi
+    echo "translation and notification prompts are not off: $file"
+    status=1
+  done < <(firefox_files)
+  ;;
+*) usage ;;
+esac
+exit $status

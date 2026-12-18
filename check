@@ -1,0 +1,18 @@
+#!/bin/bash
+# Says whether the settings are still in place, one line per browser where
+# they are not. Needs no password. --notify shows the lines as a desktop
+# notification instead (used after an Omarchy update).
+set -euo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+mapfile -t sites < <("$here/sites")
+if out=$("$here/root-install" check "${sites[@]}" 2>&1); then
+  [[ ${1:-} == --notify ]] || echo "Translation and notification prompts are off in every installed browser."
+  exit 0
+fi
+if [[ ${1:-} == --notify ]]; then
+  notify-send "Quiet browsers" "$out"$'\n'"Run $here/install.sh"
+else
+  echo "$out"
+  echo "Run $here/install.sh"
+fi
+exit 1
